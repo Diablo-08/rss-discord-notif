@@ -176,21 +176,17 @@ def build_payload(
     clean_link = link.strip() if link else ""
     has_url = clean_link.startswith(("http://", "https://"))
 
+    emoji_prefix = f"{SERVER_EMOJI_TAG} " if include_emoji else ""
+    suffix = f"\n\n{emoji_prefix}**[DL-Raw]({clean_link[:512]})**" if has_url else ""
+    base_desc = (desc or "")[: max(0, 400 - len(suffix))]
+
     embed: dict = {
         "title": (title or "Bài mới")[:256],
-        "description": (desc or "")[:400],
+        "description": f"{base_desc}{suffix}",
         "color": 0x1DA1F2,
     }
     if has_url:
         embed["url"] = clean_link[:512]
-        emoji_prefix = f"{SERVER_EMOJI_TAG} " if include_emoji else ""
-        embed["fields"] = [
-            {
-                "name": f"{emoji_prefix}Link",
-                "value": f"**[DL-Raw]({clean_link[:512]})**",
-                "inline": True,
-            }
-        ]
     if thumb:
         embed["thumbnail"] = {"url": thumb}
 
