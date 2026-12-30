@@ -58,11 +58,14 @@ def extract_thumb(item: ET.Element) -> str:
     return clean_url(m.group(1)) if m else ""
 
 
+SERVER_EMOJI_TAG = "<:emoji_10:1174377590925041694>"
+
 def build_payload(title: str, link: str, desc: str, thumb: str, include_emoji: bool) -> dict:
     clean_link = link.strip() if link else ""
     has_url = clean_link.startswith(("http://", "https://"))
 
-    suffix = f"\n\n[View]({clean_link[:512]})" if has_url else ""
+    emoji_prefix = f"{SERVER_EMOJI_TAG} " if include_emoji else ""
+    suffix = f"\n\n**{emoji_prefix}[DL-Raw]({clean_link[:512]})**" if has_url else ""
     base_desc = (desc or "")[: max(0, 400 - len(suffix))]
 
     embed: dict = {
