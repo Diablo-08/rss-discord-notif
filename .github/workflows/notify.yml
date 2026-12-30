@@ -2,7 +2,7 @@ name: RSS to Discord
 
 on:
   schedule:
-    - cron: "*/15 * * * *" # Chạy mỗi 15 phút (UTC)
+    - cron: "*/30 * * * *" # Chạy mỗi 15 phút (UTC)
   workflow_dispatch: {}
 
 permissions:
