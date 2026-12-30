@@ -18,6 +18,8 @@ jobs:
           python-version: "3.12"
       - name: Check RSS and post to Discord
         env:
+          FEED_URL: ${{ secrets.RSS_URL }}
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           RSS_URL: ${{ secrets.RSS_URL }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python notify.py
