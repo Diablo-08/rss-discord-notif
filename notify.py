@@ -59,31 +59,36 @@ def extract_thumb(item: ET.Element) -> str:
 
 
 def build_payload(title: str, link: str, desc: str, thumb: str, include_emoji: bool) -> dict:
-    embed = {
-        "title": title[:256],
-        "description": desc[:400],
+    clean_link = link.strip() if link else ""
+    has_url = clean_link.startswith(("http://", "https://"))
+
+    suffix = f"\n\n[View]({clean_link[:512]})" if has_url else ""
+    base_desc = (desc or "")[: max(0, 400 - len(suffix))]
+
+    embed: dict = {
+        "title": (title or "Bài mới")[:256],
+        "description": f"{base_desc}{suffix}",
         "color": 0x1DA1F2,
     }
-    if link:
-        embed["url"] = link
+    if has_url:
+        embed["url"] = clean_link[:512]
     if thumb:
         embed["thumbnail"] = {"url": thumb}
 
     payload: dict = {"embeds": [embed]}
 
-    if link.startswith(("http://", "https://")):
+    if has_url:
         button: dict = {
             "type": 2,
             "style": 5,
             "label": "View",
-            "url": link[:512],
+            "url": clean_link[:512],
         }
         if include_emoji:
             button["emoji"] = BUTTON_EMOJI
         payload["components"] = [{"type": 1, "components": [button]}]
 
     return payload
-
 
 def post_discord(title: str, link: str, desc: str, thumb: str, max_retries: int = 5) -> None:
     include_emoji = True
