@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 STATE_FILE = Path("state.json")
-MAX_PER_RUN = 0  # 0 = gửi hết bài mới chưa có trong state.json
+MAX_PER_RUN = 20  # Tối đa 20 bài mới mỗi lần chạy
 
 BUTTON_EMOJI = {
     "name": "emoji_10",
@@ -53,3 +53,148 @@ def extract_thumb(item: ET.Element) -> str:
         + (item.findtext("description") or "")
         + " "
         + (item.findtext("{http://www.w3.org/2005/Atom}summary") or "")
+    )
+    m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', blob, re.I)
+    return clean_url(m.group(1)) if m else ""
+
+
+def build_payload(title: str, link: str, desc: str, thumb: str, include_emoji: bool) -> dict:
+    embed = {
+        "title": title[:256],
+        "description": desc[:400],
+        "color": 0x1DA1F2,
+    }
+    if link:
+        embed["url"] = link
+    if thumb:
+        embed["thumbnail"] = {"url": thumb}
+
+    payload: dict = {"embeds": [embed]}
+
+    if link.startswith(("http://", "https://")):
+        button: dict = {
+            "type": 2,
+            "style": 5,
+            "label": "View",
+            "url": link[:512],
+        }
+        if include_emoji:
+            button["emoji"] = BUTTON_EMOJI
+        payload["components"] = [{"type": 1, "components": [button]}]
+
+    return payload
+
+
+def post_discord(title: str, link: str, desc: str, thumb: str, max_retries: int = 5) -> None:
+    include_emoji = True
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+    }
+
+    for _ in range(max_retries):
+        payload = build_payload(title, link, desc, thumb, include_emoji=include_emoji)
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(WEBHOOK_URL, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                print("Discord status:", resp.status)
+                time.sleep(1.5)
+                return
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="ignore")
+            if e.code == 429:
+                retry_after = float(e.headers.get("Retry-After", "5"))
+                if '"retry_after"' in body:
+                    try:
+                        parsed = json.loads(body)
+                        retry_after = max(retry_after, float(parsed.get("retry_after", retry_after)))
+                    except Exception:
+                        pass
+                wait_s = min(max(retry_after, 1.0), 60.0) + 0.5
+                print(f"Rate limited (429), sleeping {wait_s:.1f}s...")
+                time.sleep(wait_s)
+                continue
+
+            # Nếu webhook không dùng được custom emoji của server khác, tự fallback gửi nút View thường
+            if e.code == 400 and include_emoji and ("emoji" in body.lower() or "COMPONENT" in body):
+                print("Custom emoji rejected by webhook, retrying without emoji...")
+                include_emoji = False
+                continue
+
+            print("Discord error body:", body[:500])
+            raise
+
+    raise RuntimeError("Discord webhook still rate-limited after retries")
+
+
+def main() -> None:
+    req = urllib.request.Request(
+        RSS_URL,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw_xml = resp.read()
+
+    root = ET.fromstring(raw_xml)
+    items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+
+    seen = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else []
+    if not isinstance(seen, list):
+        seen = []
+    seen_set = set(seen)
+
+    sent = 0
+    for it in reversed(items):
+        guid = (
+            it.findtext("guid")
+            or it.findtext("{http://www.w3.org/2005/Atom}id")
+            or it.findtext("link")
+            or it.findtext("title")
+            or ""
+        ).strip()
+        if not guid or guid in seen_set:
+            continue
+
+        title = clean_text(
+            it.findtext("title")
+            or it.findtext("{http://www.w3.org/2005/Atom}title")
+            or "Bài mới"
+        )
+        link = clean_url(
+            it.findtext("link")
+            or (
+                (it.find("{http://www.w3.org/2005/Atom}link").attrib.get("href", ""))
+                if it.find("{http://www.w3.org/2005/Atom}link") is not None
+                else ""
+            )
+        )
+        desc = clean_text(
+            it.findtext("description")
+            or it.findtext("{http://www.w3.org/2005/Atom}summary")
+            or ""
+        )
+        thumb = extract_thumb(it)
+
+        post_discord(title, link, desc, thumb)
+        seen.append(guid)
+        seen_set.add(guid)
+        sent += 1
+
+        if MAX_PER_RUN and sent >= MAX_PER_RUN:
+            break
+
+    if sent > 0:
+        STATE_FILE.write_text(
+            json.dumps(seen[-200:], ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    print("New items sent:", sent)
+
+
+if __name__ == "__main__":
+    main()
