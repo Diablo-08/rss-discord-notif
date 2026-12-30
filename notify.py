@@ -9,7 +9,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 FEED_URL = os.environ.get("FEED_URL", "https://dl-raw.si/feed/")
-WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
+WEBHOOK_URL = (
+    os.environ.get("WEBHOOK_URL")
+    or os.environ.get("DISCORD_WEBHOOK")
+    or ""
+).strip()
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
 MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "20"))
 REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT", "25"))
