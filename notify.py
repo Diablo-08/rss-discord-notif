@@ -8,79 +8,191 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-STATE_FILE = Path("state.json")
-MAX_PER_RUN = 20  # Tối đa 20 bài mới mỗi lần chạy
-
-BUTTON_EMOJI = {
-    "name": "emoji_10",
-    "id": "1174377590925041694",
-    "animated": False,
-}
-
-
-def clean_url(raw: str) -> str:
-    m = re.search(r"https?://[^\s\]\"'<>()]+", raw or "")
-    return m.group(0) if m else (raw or "").strip()
-
-
-RSS_URL = clean_url(os.environ["RSS_URL"])
-WEBHOOK_URL = clean_url(os.environ["DISCORD_WEBHOOK_URL"])
-
-
-def clean_text(raw: str) -> str:
-    text = re.sub(r"<[^>]+>", " ", raw or "")
-    return re.sub(r"\s+", " ", html.unescape(text)).strip()
-
-
-def extract_thumb(item: ET.Element) -> str:
-    for tag in (
-        "{http://search.yahoo.com/mrss/}thumbnail",
-        "{http://search.yahoo.com/mrss/}content",
-    ):
-        el = item.find(tag)
-        if el is not None and el.attrib.get("url"):
-            return clean_url(el.attrib["url"])
-
-    enc = item.find("enclosure")
-    if enc is not None and enc.attrib.get("url"):
-        mime = (enc.attrib.get("type") or "").lower()
-        if not mime or mime.startswith("image/"):
-            return clean_url(enc.attrib["url"])
-
-    blob = (
-        (item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or "")
-        + " "
-        + (item.findtext("description") or "")
-        + " "
-        + (item.findtext("{http://www.w3.org/2005/Atom}summary") or "")
-    )
-    m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', blob, re.I)
-    return clean_url(m.group(1)) if m else ""
-
+FEED_URL = os.environ.get("FEED_URL", "https://dl-raw.si/feed/")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
+STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
+MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "20"))
+REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT", "25"))
 
 SERVER_EMOJI_TAG = "<:emoji_10:1174377590925041694>"
+BUTTON_EMOJI = {"id": "1174377590925041694", "name": "emoji_10"}
 
-def build_payload(title: str, link: str, desc: str, thumb: str, include_emoji: bool) -> dict:
+
+def fetch_bytes(url: str, accept: str = "*/*") -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": accept,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+        return resp.read()
+
+
+def local_name(tag: str) -> str:
+    return tag.split("}", 1)[-1].lower() if tag else ""
+
+
+def child_text(elem: ET.Element, target: str) -> str:
+    target = target.lower()
+    for child in elem:
+        if local_name(child.tag) == target:
+            return "".join(child.itertext()).strip()
+    return ""
+
+
+def extract_thumbnail(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    match = re.search(r"<img[^>]+src=[\"']([^\"']+)[\"']", raw_html, flags=re.I)
+    if not match:
+        return ""
+    src = html.unescape(match.group(1)).strip()
+    if src.startswith("//"):
+        src = "https:" + src
+    return src if src.startswith(("http://", "https://")) else ""
+
+
+def extract_summary(raw_html: str, max_len: int = 380) -> str:
+    if not raw_html:
+        return ""
+
+    text = re.sub(r"<br\s*/?>|</p>|</div>", "\n", raw_html, flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+
+    meta_lines = []
+    summary_lines = []
+    skip_mode = False
+
+    for line in lines:
+        if re.match(r"^(Pubg File|Rapidgator)$", line, flags=re.I):
+            skip_mode = True
+            continue
+
+        if line.startswith(("作家：", "ジャンル：", "雑誌・レーベル：")):
+            meta_lines.append(line)
+            continue
+
+        if skip_mode:
+            if re.search(r"\.(rar|zip|7z)\b|rapidgator", line, flags=re.I):
+                continue
+            if line.startswith(("作品内容:", "あらすじ")) or len(line) >= 35:
+                skip_mode = False
+                summary_lines.append(re.sub(r"^作品内容:\s*", "", line))
+            continue
+
+        summary_lines.append(line)
+
+    picked = summary_lines if summary_lines else meta_lines
+    if not picked:
+        return ""
+
+    header = " | ".join(meta_lines[:2])
+    body = " ".join(picked)
+    combined = f"{header}\n{body}" if (header and picked is summary_lines) else body
+
+    if len(combined) <= max_len:
+        return combined
+    return combined[: max_len - 1].rstrip() + "…"
+
+
+def parse_items(xml_bytes: bytes) -> list[dict]:
+    root = ET.fromstring(xml_bytes)
+    items = []
+
+    for elem in root.iter():
+        if local_name(elem.tag) != "item":
+            continue
+
+        title = child_text(elem, "title")
+        link = child_text(elem, "link")
+        guid = child_text(elem, "guid") or link or title
+        encoded = child_text(elem, "encoded")
+        desc_raw = child_text(elem, "description")
+        source_html = encoded or desc_raw
+
+        thumb = extract_thumbnail(source_html)
+        summary = extract_summary(source_html, max_len=380)
+        if not summary and desc_raw:
+            summary = extract_summary(desc_raw, max_len=380)
+
+        items.append(
+            {
+                "guid": guid,
+                "title": title or "Bài mới",
+                "link": link,
+                "summary": summary,
+                "thumb": thumb,
+            }
+        )
+
+    return items
+
+
+def load_state() -> list[str]:
+    if not STATE_FILE.exists():
+        return []
+    raw = STATE_FILE.read_text(encoding="utf-8").strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return [str(x) for x in data]
+    except json.JSONDecodeError:
+        print("Warning: state.json invalid, resetting to []")
+    return []
+
+
+def save_state(seen: list[str]) -> None:
+    trimmed = seen[-200:]
+    STATE_FILE.write_text(
+        json.dumps(trimmed, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def build_payload(
+    title: str,
+    link: str,
+    desc: str,
+    thumb: str,
+    include_emoji: bool,
+    include_components: bool,
+) -> dict:
     clean_link = link.strip() if link else ""
     has_url = clean_link.startswith(("http://", "https://"))
 
-    emoji_prefix = f"{SERVER_EMOJI_TAG} " if include_emoji else ""
-    suffix = f"\n\n**{emoji_prefix}[DL-Raw]({clean_link[:512]})**" if has_url else ""
-    base_desc = (desc or "")[: max(0, 400 - len(suffix))]
-
     embed: dict = {
         "title": (title or "Bài mới")[:256],
-        "description": f"{base_desc}{suffix}",
+        "description": (desc or "")[:400],
         "color": 0x1DA1F2,
     }
     if has_url:
         embed["url"] = clean_link[:512]
+        emoji_prefix = f"{SERVER_EMOJI_TAG} " if include_emoji else ""
+        embed["fields"] = [
+            {
+                "name": f"{emoji_prefix}Link",
+                "value": f"**[DL-Raw]({clean_link[:512]})**",
+                "inline": True,
+            }
+        ]
     if thumb:
         embed["thumbnail"] = {"url": thumb}
 
     payload: dict = {"embeds": [embed]}
 
-    if has_url:
+    if has_url and include_components:
         button: dict = {
             "type": 2,
             "style": 5,
@@ -93,115 +205,96 @@ def build_payload(title: str, link: str, desc: str, thumb: str, include_emoji: b
 
     return payload
 
-def post_discord(title: str, link: str, desc: str, thumb: str, max_retries: int = 5) -> None:
-    include_emoji = True
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0",
-    }
 
-    for _ in range(max_retries):
-        payload = build_payload(title, link, desc, thumb, include_emoji=include_emoji)
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(WEBHOOK_URL, data=data, headers=headers, method="POST")
+def post_webhook(payload: dict) -> None:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    for attempt in range(5):
+        req = urllib.request.Request(
+            WEBHOOK_URL,
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "rss-discord-notif/1.0",
+            },
+            method="POST",
+        )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                print("Discord status:", resp.status)
-                time.sleep(1.5)
-                return
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="ignore")
-            if e.code == 429:
-                retry_after = float(e.headers.get("Retry-After", "5"))
-                if '"retry_after"' in body:
-                    try:
-                        parsed = json.loads(body)
-                        retry_after = max(retry_after, float(parsed.get("retry_after", retry_after)))
-                    except Exception:
-                        pass
-                wait_s = min(max(retry_after, 1.0), 60.0) + 0.5
-                print(f"Rate limited (429), sleeping {wait_s:.1f}s...")
-                time.sleep(wait_s)
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                if 200 <= resp.status < 300:
+                    return
+        except urllib.error.HTTPError as err:
+            body = err.read().decode("utf-8", errors="replace")
+            if err.code == 429:
+                retry_after = 2.0
+                try:
+                    retry_after = float(json.loads(body).get("retry_after", 2.0))
+                except Exception:
+                    header_val = err.headers.get("Retry-After")
+                    if header_val:
+                        retry_after = float(header_val)
+                time.sleep(max(0.5, retry_after))
                 continue
-
-            # Nếu webhook không dùng được custom emoji của server khác, tự fallback gửi nút View thường
-            if e.code == 400 and include_emoji and ("emoji" in body.lower() or "COMPONENT" in body):
-                print("Custom emoji rejected by webhook, retrying without emoji...")
-                include_emoji = False
+            if err.code == 400 and payload.get("components"):
+                # Fallback nếu webhook không hỗ trợ components/emoji
+                payload = dict(payload)
+                payload.pop("components", None)
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 continue
+            raise RuntimeError(f"Discord HTTP {err.code}: {body}") from err
 
-            print("Discord error body:", body[:500])
-            raise
-
-    raise RuntimeError("Discord webhook still rate-limited after retries")
+    raise RuntimeError("Discord webhook failed after retries")
 
 
 def main() -> None:
-    req = urllib.request.Request(
-        RSS_URL,
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        raw_xml = resp.read()
+    if not WEBHOOK_URL:
+        raise RuntimeError("Missing WEBHOOK_URL environment variable")
 
-    root = ET.fromstring(raw_xml)
-    items = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
-
-    seen = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else []
-    if not isinstance(seen, list):
-        seen = []
+    seen = load_state()
     seen_set = set(seen)
 
-    sent = 0
-    for it in reversed(items):
-        guid = (
-            it.findtext("guid")
-            or it.findtext("{http://www.w3.org/2005/Atom}id")
-            or it.findtext("link")
-            or it.findtext("title")
-            or ""
-        ).strip()
-        if not guid or guid in seen_set:
-            continue
+    xml_bytes = fetch_bytes(FEED_URL, accept="application/rss+xml, application/xml, */*")
+    items = parse_items(xml_bytes)
 
-        title = clean_text(
-            it.findtext("title")
-            or it.findtext("{http://www.w3.org/2005/Atom}title")
-            or "Bài mới"
+    new_items = [it for it in items if it["guid"] not in seen_set]
+    new_items.reverse()  # gửi từ cũ sang mới trong lô hiện tại
+
+    batch = new_items[:MAX_PER_RUN]
+    sent_count = 0
+
+    for it in batch:
+        payload = build_payload(
+            title=it["title"],
+            link=it["link"],
+            desc=it["summary"],
+            thumb=it["thumb"],
+            include_emoji=True,
+            include_components=True,
         )
-        link = clean_url(
-            it.findtext("link")
-            or (
-                (it.find("{http://www.w3.org/2005/Atom}link").attrib.get("href", ""))
-                if it.find("{http://www.w3.org/2005/Atom}link") is not None
-                else ""
-            )
-        )
-        desc = clean_text(
-            it.findtext("description")
-            or it.findtext("{http://www.w3.org/2005/Atom}summary")
-            or ""
-        )
-        thumb = extract_thumb(it)
+        try:
+            post_webhook(payload)
+        except RuntimeError as exc:
+            if "400" in str(exc):
+                # Thử lại không dùng custom emoji trong embed field
+                fallback_payload = build_payload(
+                    title=it["title"],
+                    link=it["link"],
+                    desc=it["summary"],
+                    thumb=it["thumb"],
+                    include_emoji=False,
+                    include_components=False,
+                )
+                post_webhook(fallback_payload)
+            else:
+                raise
 
-        post_discord(title, link, desc, thumb)
-        seen.append(guid)
-        seen_set.add(guid)
-        sent += 1
+        seen.append(it["guid"])
+        seen_set.add(it["guid"])
+        sent_count += 1
+        time.sleep(0.6)
 
-        if MAX_PER_RUN and sent >= MAX_PER_RUN:
-            break
-
-    if sent > 0:
-        STATE_FILE.write_text(
-            json.dumps(seen[-200:], ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
-    print("New items sent:", sent)
+    save_state(seen)
+    print(f"Done. Sent {sent_count}/{len(new_items)} new items.")
 
 
 if __name__ == "__main__":
