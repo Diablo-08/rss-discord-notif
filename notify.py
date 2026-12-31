@@ -21,6 +21,16 @@ REQUEST_TIMEOUT = int(os.environ.get("REQUEST_TIMEOUT", "25"))
 SERVER_EMOJI_TAG = "<:emoji_10:1174377590925041694>"
 BUTTON_EMOJI = {"id": "1174377590925041694", "name": "emoji_10"}
 
+PING_USER_ID = os.environ.get("PING_USER_ID", "953931608434548787").strip()
+WATCH_KEYWORDS = [
+    kw.strip()
+    for kw in os.environ.get(
+        "WATCH_KEYWORDS",
+        "ないしょの予習",
+    ).split(",")
+    if kw.strip()
+]
+
 
 def fetch_bytes(url: str, accept: str = "*/*") -> bytes:
     req = urllib.request.Request(
@@ -165,6 +175,11 @@ def save_state(seen: list[str]) -> None:
     )
 
 
+def matches_watch_keywords(title: str, desc: str) -> bool:
+    haystack = f"{title or ''} {desc or ''}".lower()
+    return any(kw.lower() in haystack for kw in WATCH_KEYWORDS)
+
+
 def build_payload(
     title: str,
     link: str,
@@ -172,6 +187,7 @@ def build_payload(
     thumb: str,
     include_emoji: bool,
     include_components: bool,
+    ping_user: bool = False,
 ) -> dict:
     clean_link = link.strip() if link else ""
     has_url = clean_link.startswith(("http://", "https://"))
@@ -191,6 +207,10 @@ def build_payload(
         embed["thumbnail"] = {"url": thumb}
 
     payload: dict = {"embeds": [embed]}
+
+    if ping_user and PING_USER_ID:
+        payload["content"] = f"<@{PING_USER_ID}> Có bản mới của **ないしょの予習**!"
+        payload["allowed_mentions"] = {"users": [PING_USER_ID]}
 
     if has_url and include_components:
         button: dict = {
@@ -236,7 +256,6 @@ def post_webhook(payload: dict) -> None:
                 time.sleep(max(0.5, retry_after))
                 continue
             if err.code == 400 and payload.get("components"):
-                # Fallback nếu webhook không hỗ trợ components/emoji
                 payload = dict(payload)
                 payload.pop("components", None)
                 data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -257,12 +276,13 @@ def main() -> None:
     items = parse_items(xml_bytes)
 
     new_items = [it for it in items if it["guid"] not in seen_set]
-    new_items.reverse()  # gửi từ cũ sang mới trong lô hiện tại
+    new_items.reverse()
 
     batch = new_items[:MAX_PER_RUN]
     sent_count = 0
 
     for it in batch:
+        should_ping = matches_watch_keywords(it["title"], it["summary"])
         payload = build_payload(
             title=it["title"],
             link=it["link"],
@@ -270,12 +290,12 @@ def main() -> None:
             thumb=it["thumb"],
             include_emoji=True,
             include_components=True,
+            ping_user=should_ping,
         )
         try:
             post_webhook(payload)
         except RuntimeError as exc:
             if "400" in str(exc):
-                # Thử lại không dùng custom emoji trong embed field
                 fallback_payload = build_payload(
                     title=it["title"],
                     link=it["link"],
@@ -283,6 +303,7 @@ def main() -> None:
                     thumb=it["thumb"],
                     include_emoji=False,
                     include_components=False,
+                    ping_user=should_ping,
                 )
                 post_webhook(fallback_payload)
             else:
