@@ -26,7 +26,7 @@ WATCH_KEYWORDS = [
     kw.strip()
     for kw in os.environ.get(
         "WATCH_KEYWORDS",
-        "ないしょの予習,ガヴリールドロップアウト",
+        "ないしょの予習",
     ).split(",")
     if kw.strip()
 ]
@@ -209,7 +209,7 @@ def build_payload(
     payload: dict = {"embeds": [embed]}
 
     if ping_user and PING_USER_ID:
-        payload["content"] = f"<@{PING_USER_ID}> Có bản mới của **ないしょの予習**!"
+        payload["content"] = f"<@{PING_USER_ID}> Có cập nhật mới!"
         payload["allowed_mentions"] = {"users": [PING_USER_ID]}
 
     if has_url and include_components:
