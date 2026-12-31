@@ -26,7 +26,7 @@ WATCH_KEYWORDS = [
     kw.strip()
     for kw in os.environ.get(
         "WATCH_KEYWORDS",
-        "ないしょの予習",
+        "ないしょの予習,ガヴリールドロップアウト",
     ).split(",")
     if kw.strip()
 ]
